@@ -31,11 +31,23 @@ DOMAIN_URL = "https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release
 # IP：GeoIP2-CN
 IP_URL = "https://raw.githubusercontent.com/soffchen/GeoIP2-CN/release/CN-ip-cidr.txt"
 
-# 备用 IP 数据源
-# IPdeny aggregated (~2200 条):
-#   https://www.ipdeny.com/ipblocks/data/aggregated/cn-aggregated.zone
-# metowolf/iplist (~1700 条):
-#   https://raw.githubusercontent.com/metowolf/iplist/master/data/special/china.txt
+# 常驻排除网段（每次同步强制保留，不会被覆盖）
+# 包含你指定的 68.153.0.0/16 和 192.168.0.0/16，以及局域网/回环/保留段
+# 注意：不要加入 172.16.0.0/12，WARP 隧道自身可能使用该段
+LAN_ENTRIES = [
+    {"address": "68.153.0.0/16",      "description": "Custom Exclude"},
+    {"address": "192.168.0.0/16",     "description": "LAN Reserved"},
+    {"address": "10.0.0.0/8",         "description": "LAN Reserved"},
+    {"address": "127.0.0.0/8",        "description": "Loopback"},
+    {"address": "169.254.0.0/16",     "description": "Link Local"},
+    {"address": "224.0.0.0/4",        "description": "Multicast"},
+    {"address": "240.0.0.0/4",        "description": "Reserved"},
+    {"address": "255.255.255.255/32", "description": "Broadcast"},
+    {"address": "fe80::/10",          "description": "IPv6 Link Local"},
+    {"address": "fc00::/7",           "description": "IPv6 Unique Local"},
+    {"address": "::1/128",            "description": "IPv6 Loopback"},
+    {"address": "ff00::/8",           "description": "IPv6 Multicast"},
+]
 
 
 def get_cn_cidrs():
@@ -56,12 +68,9 @@ def get_cn_domains():
         line = line.strip()
         if not line or line.startswith('#'):
             continue
-        # 兼容 DOMAIN-SUFFIX,xxx 格式
         if line.startswith('DOMAIN-SUFFIX,'):
             line = line.replace('DOMAIN-SUFFIX,', '').strip()
-        # 去掉前导点（如 .baidu.com → baidu.com）
         line = line.lstrip('.')
-        # 只保留合法域名格式，过滤脏数据
         if line and VALID_DOMAIN_RE.match(line):
             domains.append(f"*.{line}")
     unique = list(set(domains))
@@ -70,16 +79,27 @@ def get_cn_domains():
 
 
 def update_split_tunnels(cidrs, domains):
+    # 仅在排除模式下常驻这些网段；include 模式下列表表示“只走隧道的目标”，不需要放
+    lan_entries = list(LAN_ENTRIES) if MODE == "exclude" else []
+    lan_set = {e["address"] for e in lan_entries}
+
+    remaining_quota = max(0, MAX_RULES - len(lan_entries))
+
     # 动态分配配额：域名取 TARGET_DOMAIN_N 条，剩余给 IP
-    max_domains = min(TARGET_DOMAIN_N, len(domains))
-    max_ips     = min(MAX_RULES - max_domains, len(cidrs))
+    max_domains = min(TARGET_DOMAIN_N, len(domains), remaining_quota)
+    max_ips     = min(remaining_quota - max_domains, len(cidrs))
 
-    # 域名规则在前（DNS 层优先命中），IP 规则在后（网络层兜底）
+    # 固定保留网段放最前，确保不会被截断；域名与 CN IP 依次在后
     domain_entries = [{"host":    d,    "description": "CN Domain"} for d    in domains[:max_domains]]
-    ip_entries     = [{"address": cidr, "description": "CN IP"}     for cidr in cidrs[:max_ips]]
-    routes = domain_entries + ip_entries
+    ip_entries     = [
+        {"address": cidr, "description": "CN IP"}
+        for cidr in cidrs
+        if cidr not in lan_set
+    ][:max_ips]
 
-    print(f"   域名规则：{len(domain_entries)} 条 | IP 规则：{len(ip_entries)} 条 | 合计：{len(routes)} 条")
+    routes = lan_entries + domain_entries + ip_entries
+
+    print(f"   常驻保留：{len(lan_entries)} 条 | 域名规则：{len(domain_entries)} 条 | CN IP 规则：{len(ip_entries)} 条 | 合计：{len(routes)} 条")
 
     if len(routes) > MAX_RULES:
         print(f"⚠️  规则总数超出限制，已截断至 {MAX_RULES} 条")
@@ -90,12 +110,8 @@ def update_split_tunnels(cidrs, domains):
     else:
         url = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/devices/policy/{MODE}"
 
-    # 必须设超时：Cloudflare API 一旦挂起，作业会一直挂到 6 小时上限，
-    # 而 concurrency 组会连带堵住后续定时运行与保活作业
     resp = requests.put(url, json=routes, headers=HEADERS, timeout=(10, 60))
 
-    # Cloudflare v4 的响应信封：HTTP 200 也可能带 success:false，
-    # 只看状态码会把失败误报成「同步成功」
     ok = resp.status_code in (200, 204)
     body = {}
     if resp.status_code == 200:
@@ -113,7 +129,6 @@ def update_split_tunnels(cidrs, domains):
         if body.get("errors"):
             print(f"   错误详情：{body.get('errors')}")
         resp.raise_for_status()
-        # 2xx + success:false 时 raise_for_status 不会抛错，必须显式非零退出
         raise SystemExit(1)
 
 
